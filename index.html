@@ -13949,6 +13949,7 @@ ${email} has been completely removed from the system.`);
                             <button class="btn btn-primary" onclick="downloadProformaInvoice('${inv.id}')">📄 Download</button>
                             ${isAdmin() ? `
                                 <button class="btn btn-secondary" onclick="editProformaInvoice('${inv.id}')">✏️ Edit</button>
+                                <button class="btn btn-secondary" onclick="convertProformaToInvoice('${inv.id}')" title="Create a tax invoice with these details">🧾 Convert to Tax Invoice</button>
                                 <button class="btn btn-secondary" onclick="cloneProformaInvoice('${inv.id}')" title="Create a new proforma invoice from this one">📄 Clone</button>
                                 <button class="btn btn-danger" onclick="deleteProformaInvoice('${inv.id}')">Delete</button>
                             ` : ''}
@@ -15304,7 +15305,7 @@ ${email} has been completely removed from the system.`);
             challanNumberInput.readOnly = !editingChallanId;
             if (!editingChallanId) {
                 challanNumberInput.value = '';
-                previewNextChallanNumber().then(n => {
+                previewNextNumber('deliveryChallan').then(n => {
                     if (!editingChallanId && !challanNumberInput.value) challanNumberInput.value = n;
                 });
             }
@@ -15318,45 +15319,51 @@ ${email} has been completely removed from the system.`);
         let editingChallanId = null;
 
         // ---- Global Delivery Challan sequence (counters/deliveryChallan = { last }) ----
-        const formatChallanNumber = n => `DC-${String(n).padStart(3, '0')}`;
+        const SEQUENCES = {
+            deliveryChallan: { prefix: 'DC-', pad: 3, list: 'deliveryChallans', field: 'challanNumber', re: /^DC-(\d+)$/i },
+            proformaInvoice: { prefix: 'PRO-', pad: 4, list: 'proformaInvoices', field: 'invoiceNumber', re: /^PRO-(\d+)/i }
+        };
 
-        function maxChallanNumberIn(projectList) {
+        const formatSeq = (key, n) => SEQUENCES[key].prefix + String(n).padStart(SEQUENCES[key].pad, '0');
+
+        function maxSeqIn(key, projectList) {
+            const { list, field, re } = SEQUENCES[key];
             let max = 0;
-            projectList.forEach(p => (p.deliveryChallans || []).forEach(dc => {
-                const m = /^DC-(\d+)$/i.exec(dc.challanNumber || '');
+            projectList.forEach(p => (p[list] || []).forEach(d => {
+                const m = re.exec(String(d[field] || '').trim());
                 if (m) max = Math.max(max, parseInt(m[1], 10));
             }));
             return max;
         }
 
-        // Highest existing DC number across ALL projects (local list is territory-filtered)
-        async function seedChallanCounter() {
-            if (!db) return maxChallanNumberIn(projects);
+        // Highest existing number across ALL projects (local list is territory-filtered)
+        async function seedSeq(key) {
+            if (!db) return maxSeqIn(key, projects);
             const snap = await db.collection('projects').get();
-            return maxChallanNumberIn(snap.docs.map(d => d.data()));
+            return maxSeqIn(key, snap.docs.map(d => d.data()));
         }
 
-        async function previewNextChallanNumber() {
+        async function previewNextNumber(key) {
             try {
-                if (!db) return formatChallanNumber(maxChallanNumberIn(projects) + 1);
-                const doc = await db.collection('counters').doc('deliveryChallan').get();
-                const last = doc.exists ? (doc.data().last || 0) : await seedChallanCounter();
-                return formatChallanNumber(last + 1);
+                if (!db) return formatSeq(key, maxSeqIn(key, projects) + 1);
+                const doc = await db.collection('counters').doc(key).get();
+                const last = doc.exists ? (doc.data().last || 0) : await seedSeq(key);
+                return formatSeq(key, last + 1);
             } catch (e) {
-                console.error('Challan number preview failed:', e);
-                return formatChallanNumber(maxChallanNumberIn(projects) + 1);
+                console.error('Number preview failed:', e);
+                return formatSeq(key, maxSeqIn(key, projects) + 1);
             }
         }
 
-        async function reserveNextChallanNumber() {
-            if (!db) return formatChallanNumber(maxChallanNumberIn(projects) + 1);
-            const ref = db.collection('counters').doc('deliveryChallan');
-            const seed = (await ref.get()).exists ? 0 : await seedChallanCounter();
+        async function reserveNextNumber(key) {
+            if (!db) return formatSeq(key, maxSeqIn(key, projects) + 1);
+            const ref = db.collection('counters').doc(key);
+            const seed = (await ref.get()).exists ? 0 : await seedSeq(key);
             return db.runTransaction(async tx => {
                 const doc = await tx.get(ref);
                 const next = (doc.exists ? (doc.data().last || 0) : seed) + 1;
                 tx.set(ref, { last: next });
-                return formatChallanNumber(next);
+                return formatSeq(key, next);
             });
         }
 
@@ -15388,11 +15395,11 @@ ${email} has been completely removed from the system.`);
 
             if (!editingChallanId) {
                 try {
-                    challanNumber = await reserveNextChallanNumber();
+                    challanNumber = await reserveNextNumber('deliveryChallan');
                     document.getElementById('challanNumber').value = challanNumber;
                 } catch (error) {
                     console.error('Error reserving challan number:', error);
-                    alert('Failed to generate challan number');
+                    alert('Failed to generate challan number: ' + (error.code || '') + ' ' + (error.message || error));
                     return;
                 }
             }
@@ -16772,7 +16779,11 @@ ${email} has been completely removed from the system.`);
             if (invoiceModalMode === 'proforma') {
                 document.getElementById('invoiceModalTitle').textContent = 'Generate Proforma Invoice';
                 document.getElementById('saveInvoiceBtn').textContent = 'Generate Proforma Invoice';
-                document.getElementById('invoiceNumber').value = nextProformaNo();
+                const numberInput = document.getElementById('invoiceNumber');
+                numberInput.value = '';
+                previewNextNumber('proformaInvoice').then(n => {
+                    if (invoiceModalMode === 'proforma' && !editingProformaId && !numberInput.value) numberInput.value = n;
+                });
             } else {
                 document.getElementById('invoiceModalTitle').textContent = 'Generate Tax Invoice';
                 document.getElementById('saveInvoiceBtn').textContent = 'Generate Invoice';
@@ -16781,6 +16792,9 @@ ${email} has been completely removed from the system.`);
                 document.getElementById('invoiceNumber').value = `INV-${String(invoiceCount).padStart(4, '0')}`;
             }
             
+            // New proforma numbers come from the global counter
+            document.getElementById('invoiceNumber').readOnly = invoiceModalMode === 'proforma';
+
             // Set today's date
             document.getElementById('invoiceDate').value = new Date().toISOString().split('T')[0];
 
@@ -16885,7 +16899,7 @@ ${email} has been completely removed from the system.`);
                 tempInvoiceItems.push({
                     id: Date.now().toString() + Math.random(),
                     description: item.name || 'Item',
-                    hsnCode: '',
+                    hsnCode: suggestHsn(item.name),
                     quantity: qty,
                     unit: 'Nos',
                     rate: rate,
@@ -16898,7 +16912,39 @@ ${email} has been completely removed from the system.`);
             renderInvoiceItemsContainer();
             calculateInvoiceTotal();
 
-            alert(`✅ Loaded ${importedCount} items from Challan #${challan.challanNumber}. Please fill in HSN codes, rates and adjust GST% as needed.`);
+            alert(`✅ Loaded ${importedCount} items from Challan #${challan.challanNumber}. Please check HSN codes, rates and adjust GST% as needed.`);
+        }
+
+        // shortcut: first matching keyword wins and codes are 4-digit headings; extend the list as items come up
+        const HSN_KEYWORDS = [
+            [/install(ation)? (charge|service)|^installation|commissioning|labou?r|\bamc\b|service charge/, '9987'],
+            [/bracket|\bmount|junction box|\bstand\b/, ''],   // accessories: don't guess from "camera"
+            [/cable|\bwires?\b|patch cord/, '8544'],
+            [/connector|rj ?45|\bbnc\b/, '8536'],
+            [/hard ?(disk|drive)|\bhdd\b|\bssd\b/, '8471'],
+            [/\b[ndx]vr\b|video recorder/, '8521'],
+            [/door ?phone|\brouter\b|(poe|network) switch|access point/, '8517'],
+            [/camera/, '8525'],
+            [/monitor\b/, '8528'],
+            [/\bups\b|\bsmps\b|power supply|adapt[eo]r/, '8504'],
+            [/batter(y|ies)/, '8507'],
+            [/alarm|siren|(smoke|motion) (sensor|detector)/, '8531']
+        ];
+
+        // Code last billed for the same description, else a keyword match, else blank
+        function suggestHsn(description) {
+            const norm = t => String(t || '').toLowerCase().replace(/\s+/g, ' ').trim();
+            const key = norm(description);
+            if (!key) return '';
+            let code = '', latest = '';
+            (projects || []).forEach(p => [...(p.invoices || []), ...(p.proformaInvoices || [])].forEach(inv =>
+                (inv.items || []).forEach(it => {
+                    if (it.hsnCode && norm(it.description) === key && String(inv.createdAt || '') >= latest) {
+                        code = it.hsnCode;
+                        latest = String(inv.createdAt || '');
+                    }
+                })));
+            return code || (HSN_KEYWORDS.find(([re]) => re.test(key)) || [])[1] || '';
         }
 
         function addInvoiceItemRow() {
@@ -16959,7 +17005,7 @@ ${email} has been completely removed from the system.`);
                                                onchange="updateInvoiceItem('${item.id}', 'description', this.value)" style="margin: 0; min-width: 200px;">
                                     </td>
                                     <td style="padding: 0.5rem;">
-                                        <input type="text" class="input" placeholder="HSN" value="${item.hsnCode}" 
+                                        <input type="text" class="input" placeholder="HSN" value="${esc(item.hsnCode)}" 
                                                onchange="updateInvoiceItem('${item.id}', 'hsnCode', this.value)" style="margin: 0; width: 100px;">
                                     </td>
                                     <td style="padding: 0.5rem;">
@@ -17010,6 +17056,10 @@ ${email} has been completely removed from the system.`);
                 if (field === 'quantity' || field === 'rate' || field === 'gstRate') {
                     item[field] = parseFloat(value) || 0;
                 } else {
+                    // never overwrite a code already there: it may be from a saved invoice
+                    if (field === 'description' && !item.hsnCode) {
+                        item.hsnCode = suggestHsn(value);
+                    }
                     item[field] = value;
                 }
                 renderInvoiceItemsContainer();
@@ -17200,7 +17250,7 @@ ${email} has been completely removed from the system.`);
         // Proforma Invoice never appears in Total Invoiced / Balance / Collection
         // or in the Master Invoice, exactly like Quotes already don't.
         async function saveProformaInvoice() {
-            const invoiceNumber = document.getElementById('invoiceNumber').value.trim();
+            let invoiceNumber = document.getElementById('invoiceNumber').value.trim();
             const invoiceDate = document.getElementById('invoiceDate').value;
             const companyName = document.getElementById('companyName').value.trim();
             const companyGSTIN = document.getElementById('companyGSTIN').value.trim();
@@ -17212,7 +17262,7 @@ ${email} has been completely removed from the system.`);
             const customerStateCode = document.getElementById('customerStateCode').value.trim();
             const customerAddress = document.getElementById('customerAddress').value.trim();
 
-            if (!invoiceNumber || !invoiceDate) {
+            if ((editingProformaId && !invoiceNumber) || !invoiceDate) {
                 alert('Please enter invoice number and date');
                 return;
             }
@@ -17262,7 +17312,11 @@ ${email} has been completely removed from the system.`);
                 createdBy: currentUser?.uid
             };
 
+            const saveBtn = document.getElementById('saveInvoiceBtn');
+            if (saveBtn.disabled) return;   // a double click must not use up two numbers
+            saveBtn.disabled = true;
             try {
+                if (!editingProformaId) proforma.invoiceNumber = await reserveNextNumber('proformaInvoice');
                 let proformaInvoices;
                 if (editingProformaId) {
                     proformaInvoices = (selectedProject.proformaInvoices || []).map(inv => inv.id === editingProformaId ? proforma : inv);
@@ -17280,17 +17334,10 @@ ${email} has been completely removed from the system.`);
                 alert('✅ Proforma Invoice saved successfully!');
             } catch (error) {
                 console.error('Error saving proforma invoice:', error);
-                alert('Failed to save proforma invoice');
+                alert('Failed to save proforma invoice: ' + (error.code || '') + ' ' + (error.message || error));
+            } finally {
+                saveBtn.disabled = false;
             }
-        }
-
-        function nextProformaNo() {
-            let max = 0;
-            (projects || []).forEach(pr => (pr.proformaInvoices || []).forEach(inv => {
-                const m = /^PRO-0*(\d+)/i.exec(String(inv.invoiceNumber || '').trim());
-                if (m) max = Math.max(max, parseInt(m[1], 10));
-            }));
-            return 'PRO-' + String(max + 1).padStart(4, '0');
         }
 
         function editProformaInvoice(id) {
@@ -17304,6 +17351,7 @@ ${email} has been completely removed from the system.`);
             document.getElementById('saveInvoiceBtn').textContent = 'Update Proforma Invoice';
 
             document.getElementById('invoiceNumber').value = invoice.invoiceNumber;
+            document.getElementById('invoiceNumber').readOnly = false;
             document.getElementById('invoiceDate').value = invoice.invoiceDate;
             document.getElementById('companyName').value = invoice.companyName;
             document.getElementById('companyGSTIN').value = invoice.companyGSTIN;
@@ -17339,6 +17387,10 @@ ${email} has been completely removed from the system.`);
             document.getElementById('invoiceModalTitle').textContent = 'Clone Proforma Invoice';
             document.getElementById('saveInvoiceBtn').textContent = 'Generate Proforma Invoice';
 
+            fillInvoiceForm(invoice);
+        }
+
+        function fillInvoiceForm(invoice) {
             document.getElementById('companyName').value = invoice.companyName || '';
             document.getElementById('companyGSTIN').value = invoice.companyGSTIN || '';
             document.getElementById('companyState').value = invoice.companyState || '';
@@ -17358,6 +17410,16 @@ ${email} has been completely removed from the system.`);
             }));
             renderInvoiceItemsContainer();
             calculateInvoiceTotal();
+        }
+
+        // Opens a new Tax Invoice pre-filled from a proforma; the proforma is untouched.
+        function convertProformaToInvoice(id) {
+            if (!checkPermission('write')) return;
+            const invoice = (selectedProject.proformaInvoices || []).find(inv => inv.id === id);
+            if (!invoice) { alert('Proforma invoice not found'); return; }
+
+            showGenerateInvoiceModal('tax');
+            fillInvoiceForm(invoice);
         }
 
         async function deleteProformaInvoice(id) {
@@ -17912,6 +17974,7 @@ ${email} has been completely removed from the system.`);
 
             // Fill form with existing data
             document.getElementById('invoiceNumber').value = invoice.invoiceNumber;
+            document.getElementById('invoiceNumber').readOnly = false;
             document.getElementById('invoiceDate').value = invoice.invoiceDate;
             document.getElementById('companyName').value = invoice.companyName;
             document.getElementById('companyGSTIN').value = invoice.companyGSTIN;
@@ -21026,6 +21089,7 @@ ${email} has been completely removed from the system.`);
         window.downloadProformaInvoice = downloadProformaInvoice;
         window.editProformaInvoice = editProformaInvoice;
         window.cloneProformaInvoice = cloneProformaInvoice;
+        window.convertProformaToInvoice = convertProformaToInvoice;
         window.deleteProformaInvoice = deleteProformaInvoice;
         window.saveProformaInvoice = saveProformaInvoice;
         window.openMasterInvoice = openMasterInvoice;
