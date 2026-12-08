@@ -4551,6 +4551,8 @@ html[data-theme="dark"] .scope-note button { color: #93c5fd; }
                                 </div>
                                 <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
                                     <button class="btn btn-secondary" onclick="openEditSupplierModal()" style="padding:0.3rem 0.75rem;font-size:0.8rem;">✏️ Edit</button>
+                                    <button class="btn btn-secondary" id="pcImportBtn" onclick="document.getElementById('pcImportFile').click()" style="display:none;padding:0.3rem 0.75rem;font-size:0.8rem;">⬆️ Import Bank Statement</button>
+                                    <input type="file" id="pcImportFile" accept=".xlsx,.xls" style="display:none" onchange="openPcImport(this)">
                                     <button class="btn btn-secondary" onclick="downloadSupplierPurchasesExcel()" style="padding:0.3rem 0.75rem;font-size:0.8rem;background:#059669;color:#fff;border-color:#059669;">⬇️ Download Excel</button>
                                     <button class="btn btn-primary" onclick="openAddPurchaseModal()" style="padding:0.3rem 0.75rem;font-size:0.8rem;">+ Purchase / Quote</button>
                                 </div>
@@ -10898,6 +10900,8 @@ ${email} has been completely removed from the system.`);
         }
 
         function renderSupplierDetail() {
+            const pcBtn = document.getElementById('pcImportBtn');
+            if (pcBtn) pcBtn.style.display = /petty/i.test(selectedSupplier?.name || '') ? '' : 'none';
             if (!selectedSupplier) return;
             const s = selectedSupplier;
             document.getElementById('supplierEmptyState').style.display  = 'none';
@@ -11232,6 +11236,163 @@ ${email} has been completely removed from the system.`);
                 }
                 default: // all_time
                     return { from: null, to: null };
+            }
+        }
+
+        // ── Petty Cash: import an ICICI "Detailed Statement" Excel ──────
+        let pcImportRows = [];
+        let pcImportSupplierId = null;
+
+        // rows = sheet as arrays of strings. Only withdrawals are spend; deposits are top-ups.
+        function parseBankStatement(rows) {
+            const head = rows.findIndex(r => r.includes('Tran. Id') && r.some(c => /^Withdrawal/.test(c)));
+            if (head < 0) return null;
+            const col = re => rows[head].findIndex(c => re.test(c));
+            const cId = col(/^Tran\. Id/), cDate = col(/^Transaction Date/), cRem = col(/^Transaction Remarks/), cAmt = col(/^Withdrawal/);
+            const months = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+            const out = [];
+            rows.slice(head + 1).forEach(r => {
+                const d = /^(\d{2})\/([A-Za-z]{3})\/(\d{4})$/.exec(String(r[cDate] || '').trim());
+                const amount = parseFloat(String(r[cAmt] || '').replace(/,/g, '')) || 0;
+                if (!d || !r[cId] || amount <= 0) return;
+                const remark = String(r[cRem] || '').trim();
+                const p = remark.split('/').map(x => x.trim());
+                let name = remark, ref = '', mode = 'bank_transfer';
+                if (p[0] === 'UPI') { name = p[2]; ref = p[1]; mode = 'upi'; }
+                else if (p[0] === 'MMT' || p[0] === 'INF') { name = [p[3], p[4]].filter(Boolean).join(' · '); ref = p[2]; }
+                else if (/^V[A-Z]{2}$/.test(p[0])) { name = p[1]; ref = p[3]; mode = 'other'; }
+                const date = `${d[3]}-${String(months.indexOf(d[2].toLowerCase()) + 1).padStart(2, '0')}-${d[1]}`;
+                out.push({
+                    key: `bank_${r[cId]}_${date}`, date, amount, mode,
+                    name: name || remark, ref: ref || r[cId],
+                    notes: remark.replace(/\/ICI[0-9a-f]{20,}\/?$/i, ''),
+                    // INF = bank-to-bank transfers (bulk/vendor payments), usually not petty cash
+                    transfer: p[0] === 'INF'
+                });
+            });
+            return out;
+        }
+
+        async function openPcImport(input) {
+            const file = input.files[0];
+            input.value = '';
+            if (!file || !selectedSupplier || !checkPermission('write')) return;
+            try {
+                if (typeof XLSX === 'undefined') await _loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js');
+                const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+                const parsed = parseBankStatement(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false, defval: '' }));
+                if (!parsed || !parsed.length) { alert('No withdrawals found. Please choose the bank "Detailed Statement" Excel.'); return; }
+
+                const existing = selectedSupplier.purchases || [];
+                const ids = new Set(existing.map(p => p.id));
+                const sameSpend = new Set(existing.map(p => `${p.date}|${(parseFloat(p.grandTotal) || 0).toFixed(2)}`));
+                pcImportRows = parsed.filter(r => !ids.has(r.key));
+                if (!pcImportRows.length) { alert('Every withdrawal in this file is already imported.'); return; }
+                pcImportRows.forEach(r => r.maybe = sameSpend.has(`${r.date}|${r.amount.toFixed(2)}`));
+                pcImportSupplierId = selectedSupplier.id;
+
+                const options = '<option value="">— No project —</option>' + [...projects]
+                    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')))
+                    .map(p => `<option value="${esc(p.id)}">${esc(p.name || '')}${p.customerName ? ' — ' + esc(p.customerName) : ''}</option>`).join('');
+                document.getElementById('pcImportBulkProject').innerHTML = '<option value="-">Set project for ticked rows shown…</option>' + options;
+                document.getElementById('pcImportSearch').value = '';
+                document.getElementById('pcImportList').innerHTML = pcImportRows.map((r, i) => `
+                    <div class="pc-imp-row" data-i="${i}" style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;padding:0.4rem 0;border-bottom:1px solid #e5e7eb;">
+                        <input type="checkbox" aria-label="Import this row" ${r.transfer || r.maybe ? '' : 'checked'} onchange="updatePcImportSummary()">
+                        <span style="font-size:0.78rem;width:80px;">${r.date}</span>
+                        <input type="text" class="input pc-imp-name" aria-label="Description" value="${esc(r.name)}" title="${esc(r.notes)}" style="margin:0;flex:1;min-width:150px;">
+                        <strong style="font-size:0.82rem;width:90px;text-align:right;">₹${fmtN(r.amount)}</strong>
+                        <select class="input pc-imp-project" aria-label="Project" style="margin:0;width:220px;">${options}</select>
+                        ${r.maybe ? '<span style="font-size:0.72rem;color:#b45309;">Same date and amount already entered</span>' : ''}
+                        ${r.transfer ? '<span style="font-size:0.72rem;color:#b45309;">Bank transfer</span>' : ''}
+                    </div>`).join('');
+                updatePcImportSummary();
+                document.getElementById('pcImportModal').classList.add('show');
+            } catch (e) {
+                console.error('Statement import failed:', e);
+                alert('Could not read this file: ' + e.message);
+            }
+        }
+
+        const _pcImportEls = () => [...document.querySelectorAll('#pcImportList .pc-imp-row')];
+
+        function updatePcImportSummary() {
+            const ticked = _pcImportEls().filter(el => el.querySelector('input[type=checkbox]').checked);
+            const total = ticked.reduce((a, el) => a + pcImportRows[el.dataset.i].amount, 0);
+            document.getElementById('pcImportSummary').textContent = `${ticked.length} of ${pcImportRows.length} withdrawals ticked · ₹${fmtN(total)}`;
+        }
+
+        function filterPcImport() {
+            const q = document.getElementById('pcImportSearch').value.toLowerCase();
+            _pcImportEls().forEach(el => {
+                const r = pcImportRows[el.dataset.i];
+                el.style.display = (r.notes + ' ' + r.date).toLowerCase().includes(q) ? 'flex' : 'none';
+            });
+        }
+
+        function tickPcImport(on) {
+            _pcImportEls().filter(el => el.style.display !== 'none').forEach(el => el.querySelector('input[type=checkbox]').checked = on);
+            updatePcImportSummary();
+        }
+
+        function assignPcImportProject(projectId) {
+            if (projectId === '-') return;
+            _pcImportEls().filter(el => el.style.display !== 'none' && el.querySelector('input[type=checkbox]').checked)
+                .forEach(el => el.querySelector('.pc-imp-project').value = projectId);
+            document.getElementById('pcImportBulkProject').value = '-';
+        }
+
+        async function savePcImport() {
+            if (!checkPermission('write')) return;
+            const supplier = suppliersData.find(s => s.id === pcImportSupplierId);
+            const btn = document.getElementById('pcImportSaveBtn');
+            if (!supplier || btn.disabled) return;
+
+            const now = new Date().toISOString();
+            const purchases = [], materials = {};
+            _pcImportEls().filter(el => el.querySelector('input[type=checkbox]').checked).forEach(el => {
+                const r = pcImportRows[el.dataset.i];
+                const projectId = el.querySelector('.pc-imp-project').value;
+                const name = el.querySelector('.pc-imp-name').value.trim() || r.name;
+                const purchase = {
+                    id: r.key, linkedMaterialId: projectId ? 'm' + r.key : '',
+                    type: 'invoice', refNumber: r.ref, date: r.date,
+                    projectId, projectName: projects.find(p => p.id === projectId)?.name || '',
+                    notes: r.notes,
+                    items: [{ name, unit: 'Nos', quantity: 1, rate: r.amount, cost: r.amount, gstPercent: 0, gstAmount: 0, total: r.amount }],
+                    totalBase: r.amount, totalGST: 0, grandTotal: r.amount,
+                    payments: [{ id: r.key, date: r.date, amount: r.amount, mode: r.mode, ref: r.ref, note: '' }],
+                    totalPaid: r.amount, balanceDue: 0, status: 'paid', files: [],
+                    createdAt: now, createdBy: currentUser?.uid || ''
+                };
+                purchases.push(purchase);
+                if (projectId) (materials[projectId] = materials[projectId] || [])
+                    .push(_materialFromPurchase(purchase, supplier.id, supplier.name, purchase.linkedMaterialId, []));
+            });
+            if (!purchases.length) { alert('Tick at least one row.'); return; }
+
+            // shortcut: purchases live in one supplier document (Firestore limit 1 MB); move to a subcollection when this trips
+            if (new Blob([JSON.stringify([...(supplier.purchases || []), ...purchases])]).size > 900000) {
+                alert('Too many entries for one supplier record. Import fewer rows, or add a second supplier such as "Petty Cash 2".');
+                return;
+            }
+
+            btn.disabled = true;
+            try {
+                // one batch: everything saves or nothing does
+                const batch = db.batch();
+                const add = firebase.firestore.FieldValue.arrayUnion;
+                batch.update(db.collection('elv_suppliers').doc(supplier.id), { purchases: add(...purchases) });
+                Object.entries(materials).forEach(([id, list]) =>
+                    batch.update(db.collection('projects').doc(id), { materials: add(...list) }));
+                await batch.commit();
+                closeModal('pcImportModal');
+                alert(`✅ Imported ${purchases.length} entries.`);
+            } catch (e) {
+                console.error('Statement import failed:', e);
+                alert('Import failed, nothing was saved: ' + e.message);
+            } finally {
+                btn.disabled = false;
             }
         }
 
@@ -12490,19 +12651,8 @@ ${email} has been completely removed from the system.`);
             return purchaseId;
         }
 
-        /**
-         * After saving a purchase in a supplier (with a projectId), create or
-         * update the matching material record inside projects.
-         * Returns the material id that was upserted.
-         */
-        async function _syncPurchaseToProject(purchase, supplierId, supplierName) {
-            const projectId = purchase.projectId;
-            if (!projectId) return null;
-            const projDoc = await db.collection('projects').doc(projectId).get();
-            if (!projDoc.exists) return null;
-            const existing   = projDoc.data().materials || [];
-            const materialId = purchase.linkedMaterialId || Date.now().toString();
-            const material = {
+        function _materialFromPurchase(purchase, supplierId, supplierName, materialId, existing) {
+            return {
                 id:               materialId,
                 supplierName,
                 supplierId,
@@ -12529,6 +12679,21 @@ ${email} has been completely removed from the system.`);
                 createdAt:  purchase.createdAt || new Date().toISOString(),
                 createdBy:  purchase.createdBy || currentUser?.uid || ''
             };
+        }
+
+        /**
+         * After saving a purchase in a supplier (with a projectId), create or
+         * update the matching material record inside projects.
+         * Returns the material id that was upserted.
+         */
+        async function _syncPurchaseToProject(purchase, supplierId, supplierName) {
+            const projectId = purchase.projectId;
+            if (!projectId) return null;
+            const projDoc = await db.collection('projects').doc(projectId).get();
+            if (!projDoc.exists) return null;
+            const existing   = projDoc.data().materials || [];
+            const materialId = purchase.linkedMaterialId || Date.now().toString();
+            const material = _materialFromPurchase(purchase, supplierId, supplierName, materialId, existing);
             const updated = purchase.linkedMaterialId && existing.find(m => m.id === purchase.linkedMaterialId)
                 ? existing.map(m => m.id === purchase.linkedMaterialId ? material : m)
                 : [...existing, material];
@@ -21090,6 +21255,12 @@ ${email} has been completely removed from the system.`);
         window.editProformaInvoice = editProformaInvoice;
         window.cloneProformaInvoice = cloneProformaInvoice;
         window.convertProformaToInvoice = convertProformaToInvoice;
+        window.openPcImport = openPcImport;
+        window.updatePcImportSummary = updatePcImportSummary;
+        window.filterPcImport = filterPcImport;
+        window.tickPcImport = tickPcImport;
+        window.assignPcImportProject = assignPcImportProject;
+        window.savePcImport = savePcImport;
         window.deleteProformaInvoice = deleteProformaInvoice;
         window.saveProformaInvoice = saveProformaInvoice;
         window.openMasterInvoice = openMasterInvoice;
@@ -23093,6 +23264,30 @@ ${email} has been completely removed from the system.`);
                 <div style="font-size: 0.75rem; color: #9ca3af; text-align: center;">
                     "Project Won" and "Project Dropped" will update the lead stage and close this form.
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Petty Cash bank statement import -->
+    <div class="modal" id="pcImportModal">
+        <div class="modal-content" style="max-width:960px;width:96%;">
+            <div class="modal-header">
+                <h2>⬆️ Import Bank Statement</h2>
+                <button class="close-btn" onclick="closeModal('pcImportModal')">×</button>
+            </div>
+            <div style="padding:1rem;">
+                <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.5rem;">
+                    <input type="text" class="input" id="pcImportSearch" placeholder="Search description…" aria-label="Search description" oninput="filterPcImport()" style="margin:0;flex:1;min-width:160px;">
+                    <select class="input" id="pcImportBulkProject" aria-label="Project for ticked rows shown" onchange="assignPcImportProject(this.value)" style="margin:0;max-width:300px;"></select>
+                    <button class="btn btn-secondary" onclick="tickPcImport(true)">Tick shown</button>
+                    <button class="btn btn-secondary" onclick="tickPcImport(false)">Untick shown</button>
+                </div>
+                <div id="pcImportSummary" style="font-size:0.8rem;margin-bottom:0.5rem;"></div>
+                <div id="pcImportList" style="max-height:55vh;overflow:auto;"></div>
+            </div>
+            <div style="display:flex;gap:0.5rem;padding:1rem;">
+                <button class="btn btn-secondary" onclick="closeModal('pcImportModal')" style="flex:1;">Cancel</button>
+                <button class="btn btn-primary" id="pcImportSaveBtn" onclick="savePcImport()" style="flex:2;">Import ticked</button>
             </div>
         </div>
     </div>
